@@ -1,4 +1,5 @@
 # mypy: allow-untyped-defs
+import abc
 import dataclasses
 import functools
 import os
@@ -7,13 +8,13 @@ import re
 import subprocess
 import sys
 import warnings
+
 from collections.abc import Callable
-from typing import Any, Union
+from typing import Any, ClassVar, Optional, Union
 
 import torch
 from torch._inductor import config
 from torch._inductor.utils import python_subprocess_env
-
 
 _IS_WINDOWS = sys.platform == "win32"
 
@@ -33,12 +34,8 @@ def _get_isa_dry_compile_fingerprint(isa_flags: str) -> str:
     return fingerprint
 
 
-class VecISA:
-    _bit_width: int
-    _macro: list[str]
-    _arch_flags: str
-    _dtype_nelements: dict[torch.dtype, int]
-
+@dataclasses.dataclass(frozen=True, slots=True)
+class VecISA(abc.ABC):
     # Note [Checking for Vectorized Support in Inductor]
     # TorchInductor CPU vectorization reuses PyTorch vectorization utility functions
     # Hence, TorchInductor would depend on Sleef* to accelerate mathematical functions
@@ -54,22 +51,24 @@ class VecISA:
     # also needs the logic
     # In fbcode however, we are using the same compiler for pytorch and for inductor codegen,
     # making the runtime check unnecessary.
-    _avx_code = """
+
+    _bit_width: ClassVar[int]
+    _macro: ClassVar[list[str]]
+    _arch_flags: ClassVar[str]
+    _dtype_nelements: ClassVar[dict[torch.dtype, int]]
+    _avx_code: ClassVar[str] = """
 #if defined(CPU_CAPABILITY_AVX512) || defined(CPU_CAPABILITY_AVX2) || defined(CPU_CAPABILITY_ZVECTOR) || defined(CPU_CAPABILITY_NEON) || defined(CPU_CAPABILITY_VSX) || defined(CPU_CAPABILITY_SVE)
 #include <ATen/cpu/vec/functional.h>
 #include <ATen/cpu/vec/vec.h>
 #endif
-
 alignas(64) float in_out_ptr0[16] = {0.0};
-
 extern "C" void __avx_chk_kernel() {
     auto tmp0 = at::vec::Vectorized<float>(1);
     auto tmp1 = tmp0.exp();
     tmp1.store(in_out_ptr0);
 }
 """  # noqa: B950
-
-    _avx_py_load = """
+    _avx_py_load: ClassVar[str] = """
 import torch
 from ctypes import cdll
 cdll.LoadLibrary("__lib_path__")
@@ -86,9 +85,6 @@ cdll.LoadLibrary("__lib_path__")
 
     def build_arch_flags(self) -> str:
         return self._arch_flags
-
-    def __hash__(self) -> int:
-        return hash(str(self))
 
     def check_build(self, code: str) -> bool:
         from torch._inductor.codecache import get_lock_dir, LOCK_TIMEOUT, write
@@ -117,19 +113,16 @@ cdll.LoadLibrary("__lib_path__")
                 output_dir,
             )
             try:
-                # Check if the output file exist, and compile when not.
                 output_path = normalize_path_separator(
                     x86_isa_help_builder.get_target_file_path()
                 )
                 if not os.path.isfile(output_path):
                     x86_isa_help_builder.build()
-
-                # Check build result
                 subprocess.check_call(
                     [
                         sys.executable,
                         "-c",
-                        VecISA._avx_py_load.replace("__lib_path__", output_path),
+                        self._avx_py_load.replace("__lib_path__", output_path),
                     ],
                     cwd=output_dir,
                     stderr=subprocess.DEVNULL,
@@ -137,41 +130,39 @@ cdll.LoadLibrary("__lib_path__")
                 )
             except Exception:
                 return False
-
             return True
 
     def __bool__(self) -> bool:
         return self.__bool__impl(config.cpp.vec_isa_ok)
 
     @functools.cache  # noqa: B019
-    def __bool__impl(self, vec_isa_ok) -> bool:
+    def __bool__impl(self, vec_isa_ok: Optional[bool]) -> bool:
         if vec_isa_ok is not None:
             return vec_isa_ok
-
         if config.is_fbcode():
             return True
+        return self.check_build(self._avx_code)
 
-        return self.check_build(VecISA._avx_code)
+    @abc.abstractmethod
+    def __str__(self) -> str:
+        pass
 
 
-@dataclasses.dataclass
+@dataclasses.dataclass(frozen=True, slots=True)
 class VecNEON(VecISA):
-    _bit_width = 128  # This is required to leverage the compute implemented in aten/src/ATen/cpu/vec/vec128/vec128_float_neon.h
+    _bit_width = 128
     _macro = ["CPU_CAPABILITY_NEON", "AT_BUILD_ARM_VEC256_WITH_SLEEF"]
-    _arch_flags = ""  # Unused
+    _arch_flags = ""
     _dtype_nelements = {torch.float: 4, torch.bfloat16: 8, torch.float16: 8}
 
     def __str__(self) -> str:
         if config.is_fbcode():
             return "neon"
-        return "asimd"  # detects the presence of advanced SIMD on armv8-a kernels
-
-    __hash__: Callable[[VecISA], Any] = VecISA.__hash__  # type: ignore[assignment]
+        return "asimd"
 
 
-@dataclasses.dataclass
+@dataclasses.dataclass(frozen=True, slots=True)
 class VecSVE256(VecISA):
-    # this function can be repurposed for SVE with variable vec length
     _bit_width = 256
     _macro = [
         "CPU_CAPABILITY_SVE",
@@ -180,7 +171,6 @@ class VecSVE256(VecISA):
         "__ARM_FEATURE_BF16",
     ]
     _arch_flags = "-march=armv8-a+sve+bf16 -msve-vector-bits=256"
-
     _dtype_nelements = {torch.float: 8, torch.bfloat16: 16, torch.float16: 16}
 
     def __str__(self) -> str:
@@ -188,10 +178,8 @@ class VecSVE256(VecISA):
             return "neon"
         return "asimd"
 
-    __hash__: Callable[[VecISA], Any] = VecISA.__hash__  # type: ignore[assignment]
 
-
-@dataclasses.dataclass
+@dataclasses.dataclass(frozen=True, slots=True)
 class VecAVX512(VecISA):
     _bit_width = 512
     _macro = ["CPU_CAPABILITY_AVX512"]
@@ -199,41 +187,32 @@ class VecAVX512(VecISA):
         "-mavx512f -mavx512dq -mavx512vl -mavx512bw -mfma"
         if not _IS_WINDOWS
         else "/arch:AVX512"
-    )  # TODO: use cflags
+    )
     _dtype_nelements = {torch.float: 16, torch.bfloat16: 32, torch.float16: 32}
     _is_avx512_bf16_supported = False
 
     def __str__(self) -> str:
         return "avx512"
 
-    __hash__: Callable[[VecISA], Any] = VecISA.__hash__  # type: ignore[assignment]
-
     _avx512_bf16_code = """
 #include <cstdint>
 #include <immintrin.h>
-
 extern "C" __m512bh __avx512_bf16_chk_kernel(__m512 a, __m512 b) {
     return _mm512_cvtne2ps_pbh(a, b);
 }
 """
 
     @functools.cache  # noqa: B019
-    # pyrefly: ignore [bad-override]
     def __bool__(self) -> bool:
-        if super().__bool__():
+        if VecISA.__bool__(self):
             if config.is_fbcode():
                 return False
-            # check avx512_bf16
             if torch.cpu._is_avx512_bf16_supported() and not _IS_WINDOWS:
-                # save _arch_flags
                 base_flags = self._arch_flags
-                # temporarily change _arch_flags for avx512_bf16 check_build
-                self._arch_flags += " -mavx512bf16"
+                object.__setattr__(self, "_arch_flags", base_flags + " -mavx512bf16")  # type: ignore[misc]
                 if self.check_build(self._avx512_bf16_code):
-                    self._is_avx512_bf16_supported = True
-                # restore _arch_flags
-                self._arch_flags = base_flags
-
+                    object.__setattr__(self, "_is_avx512_bf16_supported", True)
+                object.__setattr__(self, "_arch_flags", base_flags)  # type: ignore[misc]
             return True
         return False
 
@@ -244,11 +223,10 @@ extern "C" __m512bh __avx512_bf16_chk_kernel(__m512 a, __m512 b) {
     def build_arch_flags(self) -> str:
         if self._is_avx512_bf16_supported:
             return self._arch_flags + " -mavx512bf16"
-        else:
-            return self._arch_flags
+        return self._arch_flags
 
 
-@dataclasses.dataclass
+@dataclasses.dataclass(frozen=True, slots=True)
 class VecAVX512VNNI(VecAVX512):
     _bit_width = 512
     _arch_flags = VecAVX512._arch_flags + " -mavx512vnni -mavx512vl"
@@ -261,18 +239,14 @@ class VecAVX512VNNI(VecAVX512):
     }
 
     def __str__(self) -> str:
-        return super().__str__() + " avx512_vnni"
-
-    __hash__: Callable[[VecISA], Any] = VecISA.__hash__  # type: ignore[assignment]
+        return "avx512 avx512_vnni"
 
     _avx512_vnni_code = """
 #include <cstdint>
 #include <immintrin.h>
-
 extern "C" __m256i __avx512_vnni_chk_kernel_1(__m256i src, __m256i a, __m256i b) {
     return _mm256_dpbusd_epi32(src, a, b);
 }
-
 extern "C" __m512i __avx512_vnni_chk_kernel_2(__m512i src, __m512i a, __m512i b) {
     return _mm512_dpbusd_epi32(src, a, b);
 }
@@ -280,7 +254,7 @@ extern "C" __m512i __avx512_vnni_chk_kernel_2(__m512i src, __m512i a, __m512i b)
 
     @functools.cache  # noqa: B019
     def __bool__(self) -> bool:
-        if super().__bool__():
+        if VecAVX512.__bool__(self):
             if config.is_fbcode():
                 return False
             if (
@@ -295,22 +269,17 @@ extern "C" __m512i __avx512_vnni_chk_kernel_2(__m512i src, __m512i a, __m512i b)
         return self._arch_flags
 
 
-@dataclasses.dataclass
+@dataclasses.dataclass(frozen=True, slots=True)
 class VecAMX(VecAVX512VNNI):
     _arch_flags = VecAVX512VNNI._arch_flags + " -mamx-tile -mamx-bf16 -mamx-int8"
-    # check amx_fp16 separately since it is not always supported when amx is supported
-    # amx_fp16 intrinsic compilation need gcc >=13 on platforms which support amx_fp16
     _is_amx_fp16_supported = False
 
     def __str__(self) -> str:
-        return super().__str__() + " amx_tile"
-
-    __hash__: Callable[[VecISA], Any] = VecISA.__hash__
+        return "avx512 avx512_vnni amx_tile"
 
     _amx_code = """
 #include <cstdint>
 #include <immintrin.h>
-
 struct amx_tilecfg {
   uint8_t palette_id;
   uint8_t start_row;
@@ -318,7 +287,6 @@ struct amx_tilecfg {
   uint16_t colsb[16];
   uint8_t rows[16];
 };
-
 extern "C" void __amx_chk_kernel() {
   amx_tilecfg cfg = {0};
   _tile_loadconfig(&cfg);
@@ -327,26 +295,20 @@ extern "C" void __amx_chk_kernel() {
   _tile_dpbusd(0, 1, 2);
 }
 """
-
     _amx_fp16_code = _amx_code.replace("_tile_dpbf16ps", "_tile_dpfp16ps")
 
     @functools.cache  # noqa: B019
     def __bool__(self) -> bool:
-        if super().__bool__():
+        if VecAVX512VNNI.__bool__(self):
             if config.is_fbcode():
                 return False
             if self.check_build(VecAMX._amx_code) and torch.cpu._init_amx():
-                # check amx-fp16 as well when check amx
                 if torch.cpu._is_amx_fp16_supported():
-                    # save _arch_flags
                     base_flags = self._arch_flags
-                    # temporarily change _arch_flags for amx-fp16 check_build
-                    self._arch_flags += " -mamx-fp16"
+                    object.__setattr__(self, "_arch_flags", base_flags + " -mamx-fp16")  # type: ignore[misc]
                     if self.check_build(VecAMX._amx_fp16_code):
-                        self._is_amx_fp16_supported = True
-                    # restore _arch_flags
-                    self._arch_flags = base_flags
-
+                        object.__setattr__(self, "_is_amx_fp16_supported", True)
+                    object.__setattr__(self, "_arch_flags", base_flags)  # type: ignore[misc]
                 return True
         return False
 
@@ -357,30 +319,26 @@ extern "C" void __amx_chk_kernel() {
     def build_arch_flags(self) -> str:
         extra_flags = ""
         if self._is_avx512_bf16_supported:
-            # avx512_bf16 is not among the base flags, so we need to check and add it here
-            # And we need this flag in the WOQ case for dequantization
             extra_flags += " -mavx512bf16"
         if self._is_amx_fp16_supported:
             extra_flags += " -mamx-fp16"
         return self._arch_flags + extra_flags
 
 
-@dataclasses.dataclass
+@dataclasses.dataclass(frozen=True, slots=True)
 class VecAVX2(VecISA):
     _bit_width = 256
     _macro = ["CPU_CAPABILITY_AVX2"]
     _arch_flags = (
         "-mavx2 -mfma -mf16c" if not _IS_WINDOWS else "/arch:AVX2"
-    )  # TODO: use cflags
+    )
     _dtype_nelements = {torch.float: 8, torch.bfloat16: 16, torch.float16: 16}
 
     def __str__(self) -> str:
         return "avx2"
 
-    __hash__: Callable[[VecISA], Any] = VecISA.__hash__  # type: ignore[assignment]
 
-
-@dataclasses.dataclass
+@dataclasses.dataclass(frozen=True, slots=True)
 class VecZVECTOR(VecISA):
     _bit_width = 256
     _macro = [
@@ -394,20 +352,16 @@ class VecZVECTOR(VecISA):
     def __str__(self) -> str:
         return "zvector"
 
-    __hash__: Callable[[VecISA], Any] = VecISA.__hash__  # type: ignore[assignment]
 
-
-@dataclasses.dataclass
+@dataclasses.dataclass(frozen=True, slots=True)
 class VecVSX(VecISA):
-    _bit_width = 256  # VSX simd supports 128 bit_width, but aten is emulating it as 256
+    _bit_width = 256
     _macro = ["CPU_CAPABILITY_VSX"]
     _arch_flags = "-mvsx"
     _dtype_nelements = {torch.float: 8, torch.bfloat16: 16, torch.float16: 16}
 
     def __str__(self) -> str:
         return "vsx"
-
-    __hash__: Callable[[VecISA], Any] = VecISA.__hash__  # type: ignore[assignment]
 
 
 class InvalidVecISA(VecISA):
@@ -422,8 +376,6 @@ class InvalidVecISA(VecISA):
     def __bool__(self) -> bool:  # type: ignore[override]
         return False
 
-    __hash__: Callable[[VecISA], Any] = VecISA.__hash__  # type: ignore[assignment]
-
 
 def x86_isa_checker() -> list[str]:
     supported_isa: list[str] = []
@@ -435,9 +387,6 @@ def x86_isa_checker() -> list[str]:
             dest.append(isa_name)
 
     Arch = platform.machine()
-    """
-    Arch value is x86_64 on Linux, and the value is AMD64 on Windows.
-    """
     if Arch != "x86_64" and Arch != "AMD64":
         return supported_isa
 
@@ -469,10 +418,7 @@ def get_isa_from_cpu_capability(
     capability: Union[str, None],
     vec_isa_list: list[VecISA],
     invalid_vec_isa: InvalidVecISA,
-):
-    # AMX setting is not supported in eager
-    # VecAMX will be prioritized for selection when setting ATEN_CPU_CAPABILITY to avx512
-    # TODO add sve256 support
+) -> VecISA:
     capability_to_isa_str = {
         "default": "INVALID_VEC_ISA",
         "zvector": "zvector",
@@ -481,7 +427,6 @@ def get_isa_from_cpu_capability(
         "avx512": "avx512",
     }
     if capability in capability_to_isa_str:
-        # pyrefly: ignore [bad-index, index-error]
         isa_str = capability_to_isa_str[capability]
         if isa_str == "INVALID_VEC_ISA":
             return invalid_vec_isa
@@ -495,9 +440,6 @@ def get_isa_from_cpu_capability(
     return vec_isa_list[0]
 
 
-# Cache the cpuinfo to avoid I/O overhead. Meanwhile, the cpuinfo content
-# might have too much redundant content that is useless for ISA check. Hence,
-# we only cache some key isa information.
 @functools.cache
 def valid_vec_isa_list() -> list[VecISA]:
     isa_list: list[VecISA] = []
@@ -514,7 +456,6 @@ def valid_vec_isa_list() -> list[VecISA]:
                 line = _cpu_info.readline()
                 if not line:
                     break
-                # process line
                 featuresmatch = re.match(r"^features\s*:\s*(.*)$", line)
                 if featuresmatch:
                     for group in featuresmatch.groups():
@@ -528,11 +469,7 @@ def valid_vec_isa_list() -> list[VecISA]:
             isa_list.append(VecSVE256())
         else:
             isa_list.append(VecNEON())
-
     elif arch in ["x86_64", "AMD64"]:
-        """
-        arch value is x86_64 on Linux, and the value is AMD64 on Windows.
-        """
         _cpu_supported_x86_isa = x86_isa_checker()
         isa_list.extend(
             isa
@@ -551,8 +488,6 @@ def pick_vec_isa() -> VecISA:
     if not _valid_vec_isa_list:
         return invalid_vec_isa
 
-    # If the simdlen is None, set simdlen based on the environment ATEN_CPU_CAPABILITY
-    # to control CPU vec ISA
     if config.cpp.simdlen is None:
         return get_isa_from_cpu_capability(
             os.getenv("ATEN_CPU_CAPABILITY"), _valid_vec_isa_list, invalid_vec_isa
