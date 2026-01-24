@@ -9,47 +9,7 @@
 
 namespace pytorch_flash {
 
-fmha_bwd_traits get_ck_fmha_bwd_traits(const mask_info &mask,
-                                       std::string dtype,
-                                       int head_size,
-                                       bool has_dropout,
-                                       bool enable_bias,
-                                       bool deterministic,
-                                       bool bias_requires_grad)
-{
-    return fmha_bwd_traits{head_size,
-                           head_size,
-                           dtype,
-                           false, // is_group_mode
-                           mask.type,
-                           enable_bias ? bias_enum::elementwise_bias : bias_enum::no_bias,
-                           bias_requires_grad,    // has_dbias
-                           has_dropout,
-                           false, // s_randval
-                           deterministic};
-}
-
-
-
-aiter::mha_bwd_traits get_mha_bwd_traits(fmha_bwd_traits t, mask_info mask)
-{
-    return aiter::mha_bwd_traits(t.hdim_q,
-                          t.hdim_v,
-                          t.data_type,
-                          t.is_group_mode,
-                          mask.type,
-                          t.bias_type,
-                          t.has_dbias,
-                          t.has_dropout,
-                          t.is_store_randval,
-                          t.is_deterministic,
-                          true,                  // use_ext_asm
-                          true,                  // is_v3_atomic_fp32,
-                          1);                    // how_v3_bf16_cvt
-
-}
-
-fmha_bwd_args get_ck_fmha_bwd_args(const mask_info &mask,
+aiter::mha_bwd_args get_ck_fmha_bwd_args(const mask_info &mask,
                                    // sizes
                                    const int b,
                                    const int seqlen_q,
@@ -74,7 +34,11 @@ fmha_bwd_args get_ck_fmha_bwd_args(const mask_info &mask,
                                    at::Tensor dv,
                                    float softmax_scale,
                                    float p_dropout,
-                                   std::pair<uint64_t*, uint64_t*> drop_seed_offset)
+                                   std::pair<uint64_t*, uint64_t*> drop_seed_offset,
+                                   std::string dtype,
+                                   bool has_dropout,
+                                   bool enable_bias,
+                                   bool deterministic)
 {
     // q: (batch_size, seqlen_q, nheads, hdim)
     ck_tile::index_t batch_stride_q = q.stride(0);
@@ -160,7 +124,26 @@ fmha_bwd_args get_ck_fmha_bwd_args(const mask_info &mask,
 
     float p_undrop = 1.0 - p_dropout;
 
-    return fmha_bwd_args{q.data_ptr(),
+    return aiter::mha_bwd_args{
+                           // aiter args
+                           static_cast<int>(mask.type),  // mask_type
+                           true,              // use_asm_v3
+                           true,              // v3_atomic_fp32
+                           1,                 // v3_bf16_cvt
+                           false,             // v3_api_check
+                           // From ck fmha_bwd_traits
+                           hdim,              // hdim_q
+                           hdim,              // hdim_v
+                           dtype,             // data_type
+                           false,             // is_group_mode
+                           static_cast<int>(mask.type),  // ck_mask_type
+                           enable_bias ? static_cast<int>(bias_enum::elementwise_bias) : static_cast<int>(bias_enum::no_bias),  // bias_type
+                           bias_requires_grad,    // has_dbias
+                           has_dropout,       // has_dropout
+                           false,             // is_store_randval
+                           deterministic,     // is_deterministic
+                           // From ck fmha_bwd_args
+                           q.data_ptr(),
                          k.data_ptr(),
                          v.data_ptr(),
                          attn_bias_ptr,              // bias
@@ -176,15 +159,16 @@ fmha_bwd_args get_ck_fmha_bwd_args(const mask_info &mask,
                          dq_acc.data_ptr(),         // dq_acc
                          nullptr,                   // seqstart_q
                          nullptr,                   // seqstart_k
+                         nullptr,                   // seqlen_q_ptr
                          nullptr,                   // seqlen_k_ptr
+                         nullptr,                   // cu_seqlen_q_ptr
+                         nullptr,                   // cu_seqlen_k_ptr
                          seqlen_q,
                          seqlen_k,
                          b,
                          seqlen_q,                  // max_seqlen_q
                          seqlen_k,                  // max_seqlen_k
-                         hdim,                      // hdim_q
-                         hdim,                      // hdim_v
-                         h,                         // nhead
+                         h,                         // nhead_q
                          h_k,                       // nhead_k
                          softmax_scale,
                          stride_q,
@@ -228,10 +212,9 @@ fmha_bwd_args get_ck_fmha_bwd_args(const mask_info &mask,
                          split_stride_dq_acc,
                          mask.left,
                          mask.right,
-                         static_cast<ck_tile::index_t>(mask.type),
                          p_dropout,
                          p_undrop,
-                         drop_seed_offset};
+                         std::make_pair(*drop_seed_offset.first, *drop_seed_offset.second)};
 }
 std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor>
 mha_bwd_ck(const at::Tensor &dout,                   // batch_size x seqlen_q x num_heads, x head_size_og
@@ -423,20 +406,13 @@ mha_bwd_ck(const at::Tensor &dout,                   // batch_size x seqlen_q x 
                 dv_expanded,
                 softmax_scale,
                 p_dropout,
-                drop_seed_offset);
+                drop_seed_offset,
+                q_dtype_str,
+                is_dropout,
+                attn_bias_.has_value(),
+                deterministic);
 
-        float t = aiter::mha_bwd(args,
-                                 stream_config,
-                                 q_dtype_str,
-                                 false,             // is_group_mode
-                                 mask.type,
-                                 attn_bias_.has_value() ? bias_enum::elementwise_bias : bias_enum::no_bias,
-                                 bias_requires_grad,
-                                 false,             // is_store_randval
-                                 deterministic,
-                                 true,              // use_ext_asm
-                                 true,             // is_v3_atomic_fp32
-                                 1);                // how_v3_bf16_cvt
+        float t = aiter::mha_bwd(args, stream_config);
 
 
 
