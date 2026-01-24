@@ -853,6 +853,10 @@ class BaseConfigHeuristic(metaclass=BaseHeuristicSingleton):
         If the device does not report available shared memory, returns None.
         """
 
+        from ..utils import get_gpu_shared_memory
+
+        sm_available = None
+
         try:
             device = torch.cuda.current_device()
             props = torch.cuda.get_device_properties(device)
@@ -864,7 +868,18 @@ class BaseConfigHeuristic(metaclass=BaseHeuristicSingleton):
                 return None
 
         except Exception:
-            # If CUDA is not available or properties cannot be queried, return None
+            pass
+
+        # ROCm specific logic to get shared memory
+        if torch.version.hip and sm_available is None:
+            try:
+                sm_value = get_gpu_shared_memory()
+                if sm_value > 0:
+                    sm_available = int(sm_value)
+            except Exception:
+                pass
+
+        if sm_available is None:
             return None
 
         # TODO make a BaseDeviceConfigHeuristics to handle different device configuration in its own implementation.
@@ -1537,6 +1552,9 @@ class ROCmConfigHeuristic(BaseConfigHeuristic):
                 #  block_m and block_n must be a multiple of matrix_instr_nonkdim
                 continue
 
+            hint_override_val = (
+                -1 if conf.hint_override is None else int(conf.hint_override)
+            )
             # Construct key for finding duplicate configs
             key: tuple[int, ...] = (
                 conf.block_m,
@@ -1547,6 +1565,7 @@ class ROCmConfigHeuristic(BaseConfigHeuristic):
                 waves_per_eu,
                 matrix_instr_nonkdim,
                 kpack,
+                hint_override_val,
             )
 
             # Check if gemm specific arg exists - add to key if does
@@ -1576,7 +1595,12 @@ class ROCmConfigHeuristic(BaseConfigHeuristic):
                 }
                 if group_m is not None:
                     kwargs["GROUP_M"] = group_m
-                yield self.triton_config(**kwargs)
+
+                tc = self.triton_config(**kwargs)
+                # Preserve hint_override for multi-kernel support
+                if hasattr(conf, "hint_override") and conf.hint_override is not None:
+                    tc.hint_override = conf.hint_override
+                yield tc
 
     def get_flex_attn_fwd_configs(self, head_dim: int, dtype: Any) -> list[FlexConfig]:
         flex_attn_fwd_configs: list[FlexConfig] = []
@@ -1910,6 +1934,12 @@ class MMTemplateConfigMixin(GemmMaxAutotuneTemplateConfigHeuristics):
         if "GROUP_M" not in triton_config.kwargs:
             group_m = triton_config.kwargs.get("GROUP_M", 8)
             options_dict["GROUP_M"] = group_m
+
+        # Keep ROCm multi-kernel size bucket attached to the config
+        if torch.version.hip and "hint_override" not in options_dict:
+            hint_override = getattr(triton_config, "hint_override", None)
+            if hint_override is not None:
+                options_dict["hint_override"] = hint_override
 
         return options_dict
 
